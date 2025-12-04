@@ -1,35 +1,45 @@
+import os
+import sys
+
+# ==============================================================================
+# 🛠️ FIX LỖI SSL: ƯU TIÊN SỐ 1
+# ==============================================================================
+try:
+    import certifi
+    os.environ['REQUESTS_CA_BUNDLE'] = certifi.where()
+    os.environ['SSL_CERT_FILE'] = certifi.where()
+    print(f"✅ Đã fix cấu hình SSL: {certifi.where()}")
+except ImportError:
+    os.environ.pop('REQUESTS_CA_BUNDLE', None)
+    os.environ.pop('SSL_CERT_FILE', None)
+    print("⚠️ Chưa cài 'certifi', đã reset biến môi trường SSL.")
+
+# ==============================================================================
+# IMPORT SAU KHI FIX SSL
+# ==============================================================================
 import requests
 from bs4 import BeautifulSoup
 import time
 import random
 import json
 import csv
-import os
 import concurrent.futures
+import shutil # Thư viện để copy/move file an toàn
 
 # ==============================================================================
 # CẤU HÌNH (CONFIGURATION)
 # ==============================================================================
 
-# URL tìm kiếm của CareerViet (trang {0}, {1}...)
 BASE_LIST_URL = "https://careerviet.vn/viec-lam/tat-ca-viec-lam-trang-{}-vi.html"
-
-# Số trang muốn quét (Chạy Full 1000 trang)
 MAX_PAGES = 1000
-
-# Số luồng (Để thấp để an toàn)
 MAX_WORKERS = 2
-
 OUTPUT_JSON = "careerviet_data.json"
 OUTPUT_CSV = "careerviet_data.csv"
 
-# Headers giả lập trình duyệt xịn để tránh bị chặn 403
 headers = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-    "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
     "Referer": "https://www.google.com/",
-    "Upgrade-Insecure-Requests": "1",
     "Connection": "keep-alive",
 }
 
@@ -37,11 +47,27 @@ headers = {
 # HÀM HỖ TRỢ
 # ==============================================================================
 
+def get_existing_urls():
+    """Đọc file CSV để lấy danh sách URL đã crawl"""
+    existing_urls = set()
+    if os.path.exists(OUTPUT_CSV):
+        try:
+            with open(OUTPUT_CSV, 'r', encoding='utf-8-sig') as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    if row.get("url"):
+                        existing_urls.add(row["url"].strip())
+            print(f"📦 Đã tìm thấy {len(existing_urls)} job trong dữ liệu cũ.")
+        except Exception as e:
+            print(f"⚠️ Không đọc được file CSV cũ: {e}")
+    return existing_urls
+
 def get_request(url, context=""):
     retries = 0
     max_retries = 5
     while retries < max_retries:
         try:
+            # verify=True nhờ đoạn fix SSL ở đầu file
             r = requests.get(url, headers=headers, timeout=20)
             
             if r.status_code == 429:
@@ -51,12 +77,6 @@ def get_request(url, context=""):
                 retries += 1
                 continue
             
-            if r.status_code == 403:
-                print(f"   🚫 [{context}] 403 Forbidden -> Đợi 10s...")
-                time.sleep(10)
-                retries += 1
-                continue
-
             if r.status_code == 200:
                 return r
             
@@ -80,7 +100,6 @@ def get_content_text(element):
     return "\n".join(lines)
 
 def parse_job_detail(url):
-    """Phân tích chi tiết một trang Job CareerViet (Hỗ trợ đa cấu trúc)"""
     r = get_request(url, context="Job Detail")
     if not r: return None
 
@@ -95,38 +114,28 @@ def parse_job_detail(url):
     }
 
     try:
-        # --- XÁC ĐỊNH LOẠI CẤU TRÚC TRANG ---
+        # LOGIC PARSE GIỮ NGUYÊN NHƯ CŨ
         is_template_04 = soup.select_one(".template.template04") is not None
 
         if is_template_04:
-            # === XỬ LÝ CẤU TRÚC TEMPLATE 04 (Mới phát hiện) ===
-            
-            # 1. Tiêu đề (trong .head-template .title h1)
             title_tag = soup.select_one(".head-template .title h1")
             if title_tag: job_data["title"] = clean_text(title_tag)
 
-            # 2. Tên công ty (trong .head-template .cpn-name a)
             comp_tag = soup.select_one(".head-template .cpn-name a")
             if comp_tag: job_data["company"] = clean_text(comp_tag)
 
-            # 3. Lương (trong .head-template .salary)
             salary_tag = soup.select_one(".head-template .salary")
             if salary_tag: 
-                # Lương: Cạnh tranh -> Cạnh tranh
                 raw_salary = clean_text(salary_tag)
                 job_data["salary"] = raw_salary.replace("Lương:", "").strip()
 
-            # 4. Thông tin chi tiết (Nằm trong bảng table ở .bottom-template)
-            # Chúng ta duyệt qua các dòng tr của bảng
             rows = soup.select(".bottom-template .table tr")
             for row in rows:
                 name_td = row.select_one("td.name")
                 content_td = row.select_one("td.content")
-                
                 if name_td and content_td:
                     label = clean_text(name_td).lower()
                     value = clean_text(content_td)
-                    
                     if "địa điểm" in label: job_data["location"] = value
                     elif "kinh nghiệm" in label: job_data["experience"] = value
                     elif "hết hạn nộp" in label: job_data["deadline"] = value
@@ -134,63 +143,43 @@ def parse_job_detail(url):
                     elif "cấp bậc" in label: job_data["other_info"] += f"Cấp bậc: {value}; "
                     elif "hình thức" in label: job_data["other_info"] += f"Hình thức: {value}; "
 
-            # 5. Nội dung chính (Mô tả, Yêu cầu, Phúc lợi)
-            # Nằm trong các thẻ .detail-row hoặc .full-content
-            # Cấu trúc thường là: .title-icon + .content
             detail_rows = soup.select(".bottom-template .detail-row, .bottom-template .full-content")
             for row in detail_rows:
-                title_tag = row.select_one(".detail-title") # hoặc .title
-                if not title_tag: title_tag = row.select_one(".title") # Fallback
-                
+                title_tag = row.select_one(".detail-title") 
+                if not title_tag: title_tag = row.select_one(".title")
                 if not title_tag: continue
                 
                 header_text = clean_text(title_tag).lower()
-                
-                # Nội dung thường nằm trong .content
                 content_div = row.select_one(".content")
-                # Nếu không có .content (ví dụ Mô tả công việc nằm trực tiếp), lấy cha
                 if not content_div: content_div = row 
 
                 content = get_content_text(content_div)
-                # Xóa tiêu đề khỏi nội dung
                 content = content.replace(get_content_text(title_tag), "").strip()
 
-                if "mô tả" in header_text:
-                    job_data["description"] = content
-                elif "yêu cầu" in header_text:
-                    job_data["requirement"] = content
-                elif "phúc lợi" in header_text:
-                    job_data["benefit"] = content
+                if "mô tả" in header_text: job_data["description"] = content
+                elif "yêu cầu" in header_text: job_data["requirement"] = content
+                elif "phúc lợi" in header_text: job_data["benefit"] = content
                 elif "thông tin khác" in header_text:
-                     # Xử lý bằng cấp, độ tuổi trong thông tin khác
-                     list_items = row.find_all("li")
-                     for li in list_items:
+                      list_items = row.find_all("li")
+                      for li in list_items:
                         li_text = clean_text(li)
                         if "Bằng cấp:" in li_text: job_data["degree"] = li_text.replace("Bằng cấp:", "").strip()
                         elif "Độ tuổi:" in li_text: job_data["age"] = li_text.replace("Độ tuổi:", "").strip()
         
         else:
-            # === XỬ LÝ CẤU TRÚC CHUẨN (Standard Layout) ===
-            
-            # 1. Tiêu đề
             title_tag = soup.select_one("h1.title")
             if title_tag: job_data["title"] = clean_text(title_tag)
 
-            # 2. Tên công ty
             comp_tag = soup.select_one(".company-name")
             if comp_tag: 
                 job_data["company"] = clean_text(comp_tag)
             else:
-                # Fallback: Tìm trong breadcrumb
                 breadcrumbs = soup.select(".breadcrumb a")
-                if len(breadcrumbs) > 2:
-                    job_data["company"] = clean_text(breadcrumbs[2])
+                if len(breadcrumbs) > 2: job_data["company"] = clean_text(breadcrumbs[2])
                 else:
-                     # Fallback 2: Cấu trúc h2.cpn-name
                     comp_tag_2 = soup.select_one("h2.cpn-name a.job-company-name")
                     if comp_tag_2: job_data["company"] = clean_text(comp_tag_2)
 
-            # 3. Các thông tin cơ bản (Lương, Địa điểm...) dùng icon
             salary_icon = soup.select_one(".fa-usd")
             if salary_icon:
                 parent_li = salary_icon.find_parent("li")
@@ -222,7 +211,6 @@ def parse_job_detail(url):
                     val = parent_li.find("p")
                     if val: job_data["industry"] = clean_text(val)
 
-            # 4. Nội dung chi tiết
             rows = soup.select(".detail-row")
             for row in rows:
                 title_tag = row.select_one(".detail-title")
@@ -232,20 +220,15 @@ def parse_job_detail(url):
                 content = get_content_text(row)
                 content = content.replace(get_content_text(title_tag), "").strip()
 
-                if "mô tả" in header_text:
-                    job_data["description"] = content
-                elif "yêu cầu" in header_text:
-                    job_data["requirement"] = content
+                if "mô tả" in header_text: job_data["description"] = content
+                elif "yêu cầu" in header_text: job_data["requirement"] = content
                 elif "phúc lợi" in header_text:
                     welfare = row.select_one(".welfare-list")
                     if welfare: job_data["benefit"] = get_content_text(welfare)
                     else: job_data["benefit"] = content
-                
                 elif "thông tin khác" in header_text:
                     fck_div = row.select_one(".content_fck")
-                    # Đôi khi class là .content thay vì .content_fck
                     if not fck_div: fck_div = row.select_one(".content")
-                    
                     if fck_div:
                         list_items = fck_div.find_all("li")
                         other_info_list = []
@@ -265,17 +248,7 @@ def parse_job_detail(url):
 def save_to_file(data_list):
     if not data_list: return
     
-    if os.path.exists(OUTPUT_JSON):
-        try:
-            with open(OUTPUT_JSON, 'r', encoding='utf-8') as f:
-                current = json.load(f)
-        except: current = []
-    else: current = []
-    
-    current.extend(data_list)
-    with open(OUTPUT_JSON, 'w', encoding='utf-8') as f:
-        json.dump(current, f, ensure_ascii=False, indent=4)
-
+    # Lưu CSV (Append mode)
     file_exists = os.path.exists(OUTPUT_CSV)
     with open(OUTPUT_CSV, 'a', newline='', encoding='utf-8-sig') as f:
         writer = csv.DictWriter(f, fieldnames=[
@@ -286,14 +259,34 @@ def save_to_file(data_list):
         ])
         if not file_exists: writer.writeheader()
         writer.writerows(data_list)
+    
+    # Lưu JSON (Safe Save Mode)
+    current = []
+    if os.path.exists(OUTPUT_JSON):
+        try:
+            with open(OUTPUT_JSON, 'r', encoding='utf-8') as f:
+                current = json.load(f)
+        except: current = []
+    
+    current.extend(data_list)
+    
+    # Ghi vào file .tmp rồi rename
+    temp_file = OUTPUT_JSON + ".tmp"
+    try:
+        with open(temp_file, 'w', encoding='utf-8') as f:
+            json.dump(current, f, ensure_ascii=False, indent=4)
+        os.replace(temp_file, OUTPUT_JSON)
+    except Exception as e:
+        print(f"⚠️ Lỗi lưu JSON: {e}")
 
 # ==============================================================================
 # MAIN PROGRAM
 # ==============================================================================
 
 def main():
-    print(f"🚀 BẮT ĐẦU CRAWL CAREERVIET ({MAX_PAGES} trang)...")
+    print(f"🚀 BẮT ĐẦU CRAWL CAREERVIET (Fixed SSL & Resume Mode)...")
     
+    existing_urls = get_existing_urls()
     total_jobs_crawled = 0
 
     for page in range(1, MAX_PAGES + 1):
@@ -303,23 +296,36 @@ def main():
         if not r: continue
 
         soup = BeautifulSoup(r.text, "html.parser")
-        
         link_tags = soup.select("a.job_link")
         
         job_links = []
+        skipped_count = 0
+        
+        # Lọc link: Chỉ lấy link jobs VÀ chưa có trong existing_urls
         for tag in link_tags:
             href = tag.get('href')
             if href:
                 if not href.startswith("http"):
                     href = "https://careerviet.vn" + href
-                if href not in job_links:
-                    job_links.append(href)
+                
+                clean_link = href.split('?')[0] # Làm sạch URL để so sánh
+                
+                if clean_link in existing_urls:
+                    skipped_count += 1
+                elif clean_link not in job_links:
+                    job_links.append(clean_link)
         
-        if len(job_links) < 5:
-            print(f"   🛑 Trang {page} chỉ có {len(job_links)} công việc (< 5). Dừng chương trình.")
-            break
+        if skipped_count > 0:
+            print(f"   ⏭️  Đã bỏ qua {skipped_count} jobs trùng.")
 
-        print(f"   ✔️ Tìm thấy {len(job_links)} công việc. Bắt đầu tải chi tiết...")
+        if not job_links:
+            # Nếu trang này toàn job trùng, có thể các trang sau cũng vậy (nếu sort theo ngày)
+            # Nhưng an toàn thì cứ chạy tiếp, hoặc dừng nếu > 5 trang liên tiếp trùng hết
+            print(f"   ⚠️ Không có job mới nào ở trang {page}.")
+            time.sleep(2)
+            continue
+
+        print(f"   ✔️ Tìm thấy {len(job_links)} công việc MỚI. Bắt đầu tải...")
 
         page_results = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
@@ -330,7 +336,8 @@ def main():
                     data = future.result()
                     if data:
                         page_results.append(data)
-                        print(f"      ✅ [{i+1}/{len(job_links)}] {data.get('title', 'No Title')[:40]}...")
+                        existing_urls.add(url) # Thêm vào danh sách đã có để lần sau không crawl lại
+                        print(f"      ✅ [{i+1}/{len(job_links)}] {data.get('title', 'No Title')[:30]}...")
                     else:
                         print(f"      ❌ [{i+1}/{len(job_links)}] Thất bại: {url}")
                 except Exception as exc:
@@ -343,10 +350,10 @@ def main():
             total_jobs_crawled += len(page_results)
             print(f"   💾 Đã lưu thêm {len(page_results)} jobs.")
         
-        time.sleep(random.uniform(5, 8))
+        time.sleep(random.uniform(4, 6))
 
     print("\n===== HOÀN THÀNH TOÀN BỘ =====")
-    print(f"Tổng số công việc thu được: {total_jobs_crawled}")
+    print(f"Tổng số công việc mới thu được: {total_jobs_crawled}")
 
 if __name__ == "__main__":
     main()

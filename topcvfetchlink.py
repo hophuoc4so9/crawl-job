@@ -1,10 +1,29 @@
+import os
+import sys
+
+# ==============================================================================
+# 🛠️ FIX LỖI SSL: PHƯƠNG ÁN GÁN CỨNG (FORCE OVERRIDE)
+# ==============================================================================
+# Đoạn này phải đặt TRƯỚC khi import requests để đảm bảo ăn cấu hình
+try:
+    import certifi
+    # Gán thẳng đường dẫn chứng chỉ chuẩn của Python vào biến môi trường
+    os.environ['REQUESTS_CA_BUNDLE'] = certifi.where()
+    os.environ['SSL_CERT_FILE'] = certifi.where()
+    print(f"✅ Đã fix SSL Path thành: {certifi.where()}")
+except ImportError:
+    print("⚠️ Chưa cài certifi. Hãy chạy: pip install certifi")
+    # Fallback nếu không có certifi (xóa biến sai đi)
+    os.environ.pop('REQUESTS_CA_BUNDLE', None)
+    os.environ.pop('SSL_CERT_FILE', None)
+
+# Bây giờ mới import các thư viện khác
 import requests
 from bs4 import BeautifulSoup
 import time
 import random
 import json
 import csv
-import os
 import concurrent.futures
 
 # ==============================================================================
@@ -12,12 +31,10 @@ import concurrent.futures
 # ==============================================================================
 
 BASE_LIST_URL = "https://www.topcv.vn/tim-viec-lam-moi-nhat?page={}"
-MAX_PAGES = 200      # Số trang muốn quét
-MAX_WORKERS = 2      # Số luồng (Nên để 2 để tránh bị 429)
+MAX_PAGES = 200      
+MAX_WORKERS = 2      
 OUTPUT_JSON = "topcv_full_data.json"
 OUTPUT_CSV = "topcv_full_data.csv"
-
-# Danh sách Proxy (Nếu có)
 PROXY_LIST = []
 
 headers = {
@@ -32,6 +49,21 @@ headers = {
 # CÁC HÀM HỖ TRỢ
 # ==============================================================================
 
+def get_existing_urls():
+    """Đọc file CSV để lấy danh sách URL đã crawl"""
+    existing_urls = set()
+    if os.path.exists(OUTPUT_CSV):
+        try:
+            with open(OUTPUT_CSV, 'r', encoding='utf-8-sig') as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    if row.get("url"):
+                        existing_urls.add(row["url"].strip())
+            print(f"📦 Đã tìm thấy {len(existing_urls)} job trong dữ liệu cũ.")
+        except Exception as e:
+            print(f"⚠️ Không đọc được file CSV cũ: {e}")
+    return existing_urls
+
 def get_proxy():
     if PROXY_LIST:
         proxy_url = random.choice(PROXY_LIST)
@@ -45,6 +77,7 @@ def get_request(url, context=""):
     while retries < max_retries:
         try:
             proxies = get_proxy()
+            # verify=True là mặc định, nhưng nhờ đoạn os.environ ở trên nó sẽ trỏ đúng file
             r = requests.get(url, headers=headers, proxies=proxies, timeout=20)
             
             if r.status_code == 429:
@@ -61,6 +94,17 @@ def get_request(url, context=""):
             retries += 1
             time.sleep(3)
 
+        except requests.exceptions.SSLError as ssl_err:
+             # Nếu vẫn lỗi SSL thì thử tắt verify (Backup plan)
+            print(f"   ⚠️ [{context}] Lỗi SSL, đang thử bypass verify... ({str(ssl_err)[:50]})")
+            try:
+                r = requests.get(url, headers=headers, proxies=proxies, timeout=20, verify=False)
+                if r.status_code == 200: return r
+            except:
+                pass
+            retries += 1
+            time.sleep(3)
+
         except Exception as e:
             print(f"   ❌ [{context}] Lỗi kết nối: {str(e)[:100]}...")
             retries += 1
@@ -69,10 +113,7 @@ def get_request(url, context=""):
     return None
 
 def clean_text(element):
-    """Hàm làm sạch text: Thêm dấu cách giữa các thẻ con để tránh dính chữ"""
-    if not element:
-        return ""
-    # separator=" " giúp tách các thẻ span/div con bằng dấu cách
+    if not element: return ""
     return element.get_text(separator=" ", strip=True)
 
 def parse_job_detail(url):
@@ -89,16 +130,12 @@ def parse_job_detail(url):
     }
 
     try:
-        # 1. Thông tin cơ bản (Dùng clean_text để sửa lỗi dính chữ)
         title_tag = soup.select_one(".job-detail__info--title")
-        if title_tag: 
-            job_data["title"] = clean_text(title_tag)
+        if title_tag: job_data["title"] = clean_text(title_tag)
 
         company_tag = soup.select_one(".job-detail__company--information-item.company-name .name")
-        if company_tag: 
-            job_data["company"] = clean_text(company_tag)
+        if company_tag: job_data["company"] = clean_text(company_tag)
 
-        # 2. Header info
         sections = soup.select(".job-detail__info--section")
         for section in sections:
             label = section.select_one(".job-detail__info--section-content-title")
@@ -110,15 +147,9 @@ def parse_job_detail(url):
                 elif "Địa điểm" in l_text: job_data["location"] = v_text
                 elif "Kinh nghiệm" in l_text: job_data["experience"] = v_text
 
-        # 3. Hạn nộp
         deadline_tag = soup.select_one(".job-detail__info--deadline")
-        if deadline_tag: 
-            # Lấy text có separator để tách chữ "Hạn nộp hồ sơ:" và ngày tháng
-            raw_dl = clean_text(deadline_tag)
-            # Xử lý cắt chuỗi thừa nếu cần (Tùy chọn)
-            job_data["deadline"] = raw_dl
+        if deadline_tag: job_data["deadline"] = clean_text(deadline_tag)
 
-        # 4. Nội dung chi tiết (Giữ nguyên separator="\n" để xuống dòng đẹp)
         desc_items = soup.select(".job-description__item")
         for item in desc_items:
             header = item.find("h3")
@@ -131,7 +162,6 @@ def parse_job_detail(url):
                 elif "Yêu cầu ứng viên" in header_text: job_data["requirement"] = content_text
                 elif "Quyền lợi" in header_text: job_data["benefit"] = content_text
 
-        # 5. Tags
         tags_container = soup.select_one(".job-tags")
         if tags_container:
             groups = tags_container.select(".job-tags__group")
@@ -139,12 +169,9 @@ def parse_job_detail(url):
                 name_tag = group.select_one(".job-tags__group-name")
                 if not name_tag: continue
                 group_name = clean_text(name_tag).replace(":", "")
-                
                 tag_items = group.select(".job-tags__group-list-tag-scroll .item.search-from-tag")
-                # Dùng clean_text cho từng tag nhỏ
                 tag_list = [clean_text(t) for t in tag_items]
                 tag_string = "; ".join(tag_list)
-                
                 if "Yêu cầu" in group_name: job_data["tags_requirement"] = tag_string
                 elif "Quyền lợi" in group_name: job_data["tags_benefit"] = tag_string
                 elif "Chuyên môn" in group_name: job_data["tags_specialization"] = tag_string
@@ -156,22 +183,7 @@ def parse_job_detail(url):
 
 def save_to_file(data_list):
     if not data_list: return
-
-    # Lưu JSON
-    if os.path.exists(OUTPUT_JSON):
-        try:
-            with open(OUTPUT_JSON, 'r', encoding='utf-8') as f:
-                current_data = json.load(f)
-        except:
-            current_data = []
-    else:
-        current_data = []
     
-    current_data.extend(data_list)
-    with open(OUTPUT_JSON, 'w', encoding='utf-8') as f:
-        json.dump(current_data, f, ensure_ascii=False, indent=4)
-
-    # Lưu CSV
     file_exists = os.path.exists(OUTPUT_CSV)
     with open(OUTPUT_CSV, 'a', newline='', encoding='utf-8-sig') as f:
         writer = csv.DictWriter(f, fieldnames=[
@@ -180,9 +192,19 @@ def save_to_file(data_list):
             "tags_requirement", "tags_benefit", "tags_specialization",
             "description", "requirement", "benefit"
         ])
-        if not file_exists:
-            writer.writeheader()
+        if not file_exists: writer.writeheader()
         writer.writerows(data_list)
+        
+    current_data = []
+    if os.path.exists(OUTPUT_JSON):
+        try:
+            with open(OUTPUT_JSON, 'r', encoding='utf-8') as f:
+                current_data = json.load(f)
+        except: current_data = []
+    
+    current_data.extend(data_list)
+    with open(OUTPUT_JSON, 'w', encoding='utf-8') as f:
+        json.dump(current_data, f, ensure_ascii=False, indent=4)
 
 # ==============================================================================
 # MAIN PROGRAM
@@ -190,63 +212,64 @@ def save_to_file(data_list):
 
 def main():
     print("="*50)
-    print(f"🚀 BẮT ĐẦU CRAWL TOPCV (FIX DÍNH CHỮ)")
-    print(f"📄 Số trang dự kiến: {MAX_PAGES}")
-    print(f"⚡ Số luồng (Workers): {MAX_WORKERS}")
+    print(f"🚀 BẮT ĐẦU CRAWL TOPCV (STRONG SSL FIX)")
+    print(f"📄 Số trang: {MAX_PAGES} | ⚡ Workers: {MAX_WORKERS}")
     print("="*50)
     
+    existing_urls = get_existing_urls()
     total_jobs_crawled = 0
 
     for page in range(1, MAX_PAGES + 1):
-        print(f"\n[Page {page}/{MAX_PAGES}] Đang lấy danh sách công việc...")
+        print(f"\n[Page {page}/{MAX_PAGES}] Đang lấy danh sách...")
         
         r = get_request(BASE_LIST_URL.format(page), context=f"List Page {page}")
         if not r: 
-            print(f"   ⏩ Bỏ qua Page {page} do không truy cập được.")
+            print(f"   ⏩ Bỏ qua Page {page}")
             continue
 
         soup = BeautifulSoup(r.text, "html.parser")
         raw_links = [a['href'] for a in soup.find_all("a", href=True)]
         
         job_links = []
+        skipped = 0
         for link in raw_links:
             if not link.startswith("http"): link = "https://www.topcv.vn" + link
             if link.startswith("https://www.topcv.vn/viec-lam/") and link != "https://www.topcv.vn/viec-lam/":
                 clean_link = link.split('?')[0]
-                if clean_link not in job_links:
-                    job_links.append(clean_link)
+                if clean_link in existing_urls: skipped += 1
+                elif clean_link not in job_links: job_links.append(clean_link)
         
-        print(f"   ✔️ Tìm thấy {len(job_links)} công việc. Bắt đầu tải chi tiết...")
+        if skipped > 0: print(f"   ⏭️  Đã bỏ qua {skipped} jobs trùng.")
+        if not job_links:
+            print("   ⚠️ Không có job mới.")
+            continue
+            
+        print(f"   ✔️ Tìm thấy {len(job_links)} jobs mới. Downloading...")
 
         page_results = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
             future_to_url = {executor.submit(parse_job_detail, url): url for url in job_links}
-            
             for i, future in enumerate(concurrent.futures.as_completed(future_to_url)):
                 url = future_to_url[future]
                 try:
                     data = future.result()
                     if data:
                         page_results.append(data)
-                        print(f"      ✅ [{i+1}/{len(job_links)}] {data.get('title', 'Unknown Title')[:40]}...")
+                        existing_urls.add(url)
+                        print(f"      ✅ [{i+1}/{len(job_links)}] {data.get('title', 'Unknown')[:30]}...")
                     else:
-                        print(f"      ❌ [{i+1}/{len(job_links)}] Thất bại: {url}")
-                except Exception as exc:
-                    print(f"      ❌ Lỗi ngoại lệ: {exc}")
-                
-                time.sleep(random.uniform(2, 4))
+                        print(f"      ❌ Failed: {url}")
+                except: pass
+                time.sleep(1)
 
         if page_results:
             save_to_file(page_results)
             total_jobs_crawled += len(page_results)
-            print(f"   💾 Đã lưu {len(page_results)} công việc.")
+            print(f"   💾 Saved {len(page_results)} jobs.")
         
-        sleep_time = random.uniform(5, 8)
-        print(f"   💤 Nghỉ {sleep_time:.1f}s...")
-        time.sleep(sleep_time)
+        time.sleep(random.uniform(3, 5))
 
-    print("\n" + "="*50)
-    print(f"🎉 HOÀN THÀNH! Tổng cộng: {total_jobs_crawled} jobs")
+    print(f"\n🎉 DONE! Tổng cộng: {total_jobs_crawled} jobs.")
 
 if __name__ == "__main__":
     main()
